@@ -1,18 +1,29 @@
 #!/bin/bash
 # Builds "build/ZMK Local Builder.app" from the Swift package.
 #
-#   scripts/bundle-app.sh [release|debug]
+#   scripts/bundle-app.sh [release|debug] [--universal]
+#
+# --universal builds for both Apple Silicon and Intel. VERSION overrides the
+# app version (default 0.1.0).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CONFIG="${1:-release}"
+CONFIG="release"
+ARCH_ARGS=()
+for arg in "$@"; do
+	case "$arg" in
+		release|debug) CONFIG="$arg" ;;
+		--universal) ARCH_ARGS=(--arch arm64 --arch x86_64) ;;
+		*) echo "unknown option $arg" >&2; exit 2 ;;
+	esac
+done
 APP_NAME="ZMK Local Builder"
 APP="build/$APP_NAME.app"
-VERSION="0.1.0"
+VERSION="${VERSION:-0.1.0}"
 
-swift build -c "$CONFIG" --product ZMKLocal
-swift build -c "$CONFIG" --product zmklocal-cli
-BIN="$(swift build -c "$CONFIG" --show-bin-path)"
+swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --product ZMKLocal
+swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --product zmklocal-cli
+BIN="$(swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

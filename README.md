@@ -4,11 +4,20 @@ SliceMK ErgoDox Wireless용 키맵을 편집하고, ZMK 펌웨어를 **Mac에서
 [SliceMK 웹 구성기](https://config.slicemk.com/zmk/)를 분석해 같은 JSON 형식과 같은 변환 규칙을 따르도록 만들었습니다.
 Docker나 서버는 필요 없습니다. SliceMK와는 관계없는 개인 프로젝트입니다.
 
-## 빌드와 실행
+## 설치
+
+1. [Releases](https://github.com/taejukim/ZMKLocalBuilder/releases)에서 `ZMKLocalBuilder-<버전>.dmg`를 받아 엽니다.
+2. `ZMK Local Builder`를 `Applications`로 끌어다 놓습니다. Apple Silicon과 Intel을 모두 지원하는 universal 빌드입니다.
+3. 처음 실행할 때 확인이 필요합니다. Apple Developer ID로 서명·공증하지 않은 앱이라 macOS가 "확인할 수 없음"이라며 실행을 막습니다. 다음 중 하나로 허용합니다.
+   - **시스템 설정 > 개인정보 보호 및 보안**에서 ZMK Local Builder의 **그래도 열기**를 누릅니다.
+   - 또는 터미널에서 `xattr -dr com.apple.quarantine "/Applications/ZMK Local Builder.app"`를 실행합니다.
+
+## 직접 빌드
 
 ```bash
-scripts/bundle-app.sh            # build/ZMK Local Builder.app 생성 (release)
+scripts/bundle-app.sh            # build/ZMK Local Builder.app 생성 (release, 이 Mac 아키텍처)
 open "build/ZMK Local Builder.app"
+VERSION=0.1.0 scripts/make-dmg.sh   # universal 앱 + build/ZMKLocalBuilder-0.1.0.dmg
 swift test                       # Core 단위 테스트
 ```
 
