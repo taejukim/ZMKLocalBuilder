@@ -1,0 +1,344 @@
+import Foundation
+
+/// Files written into the ZMK config directory for a build.
+public struct GeneratedSources: Equatable, Sendable {
+	public let keymapFileName: String
+	public let keymap: String
+	public let confFileName: String
+	public let conf: String
+	/// Zephyr snippets to pass to `west build -S`.
+	public let snippets: [String]
+	public let warnings: [ValidationIssue]
+
+	public func write(to directory: URL) throws {
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		try keymap.write(to: directory.appendingPathComponent(keymapFileName), atomically: true, encoding: .utf8)
+		try conf.write(to: directory.appendingPathComponent(confFileName), atomically: true, encoding: .utf8)
+	}
+}
+
+public struct GenerationError: LocalizedError, Sendable {
+	public let issues: [ValidationIssue]
+
+	public var errorDescription: String? {
+		let lines = issues.prefix(8).map { "\($0.location): \($0.message)" }
+		let more = issues.count > 8 ? "\n…and \(issues.count - 8) more" : ""
+		return "The keymap has \(issues.count) problem(s):\n" + lines.joined(separator: "\n") + more
+	}
+}
+
+/// Converts a `KeymapConfig` into a ZMK `.keymap` (DeviceTree) and `.conf` (Kconfig).
+///
+/// The output follows the files the SliceMK web configurator ships in its
+/// build bundles: `LAYER_*` defines, `ZMK_MACRO` string macros with 10 ms
+/// timing, `&sys_off` on the board button of a dongleless left half, and the
+/// `Kconfig` map written verbatim to the `.conf` file.
+public enum KeymapGenerator {
+	public static let generatorName = "ZMK Local Builder"
+
+	public static func generate(_ config: KeymapConfig, date: Date = Date()) throws -> GeneratedSources {
+		guard let layout = KeyboardLayout.named(config.keyboard) else {
+			throw GenerationError(issues: [ValidationIssue(severity: .error, layer: nil, key: nil, message: "Unsupported keyboard \"\(config.keyboard)\".")])
+		}
+		let issues = KeymapValidator.validate(config, layout: layout)
+		let errors = issues.filter { $0.severity == .error }
+		guard errors.isEmpty else { throw GenerationError(issues: errors) }
+
+		let defines = layerDefines(config.layers)
+		var macros = MacroBuilder()
+		let layerBindings: [[String]] = config.layers.map { layer in
+			layer.keys.map { binding($0, layerDefines: defines, macros: &macros) }
+		}
+
+		let keymap = renderKeymap(config: config, layout: layout, defines: defines, layerBindings: layerBindings, macros: macros, date: date)
+		return GeneratedSources(
+			keymapFileName: layout.keymapFileName,
+			keymap: keymap,
+			confFileName: "\(config.shield).conf",
+			conf: renderConf(config: config, date: date),
+			snippets: config.advanced.logging.isEmpty ? [] : ["zmk-usb-logging"],
+			warnings: issues.filter { $0.severity == .warning }
+		)
+	}
+
+	/// `#define` name for each layer, e.g. "fn" -> `LAYER_FN`. Collisions get the index appended.
+	static func layerDefines(_ layers: [Layer]) -> [String: String] {
+		var used = Set<String>()
+		var result: [String: String] = [:]
+		for (i, layer) in layers.enumerated() where result[layer.name] == nil {
+			let cleaned = String(layer.name.uppercased().map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "_" })
+			var name = "LAYER_" + (cleaned.isEmpty ? String(i) : cleaned)
+			if used.contains(name) { name += "_\(i)" }
+			used.insert(name)
+			result[layer.name] = name
+		}
+		return result
+	}
+
+	static func binding(_ key: KeyBinding, layerDefines: [String: String], macros: inout MacroBuilder) -> String {
+		let args = key.args
+		func expr(_ i: Int) -> String { KeyExpression(parsing: args[i]).zmk ?? args[i] }
+		func layer(_ i: Int) -> String { layerDefines[args[i]] ?? "0" }
+
+		switch key.behavior {
+		case "$placeholder":
+			return "&none"
+		case "$custom":
+			return args[0].trimmingCharacters(in: .whitespacesAndNewlines)
+		case "$ascii_string", "$unicode_string_windows", "$unicode_string_wincompose", "$unicode_string_linux":
+			return "&" + macros.label(for: args[0], behavior: key.behavior)
+		case "&kp", "&kt", "&sk":
+			return "\(key.behavior) \(expr(0))"
+		case "&mt":
+			return "&mt \(expr(0)) \(expr(1))"
+		case "&lt":
+			return "&lt \(layer(0)) \(expr(1))"
+		case "&mo", "&to", "&tog", "&sl":
+			return "\(key.behavior) \(layer(0))"
+		default:
+			return ([key.behavior] + args).joined(separator: " ")
+		}
+	}
+
+	static func dtsString(_ s: String) -> String {
+		"\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+	}
+
+	static func comment(_ s: String, indent: String) -> String? {
+		let text = s.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !text.isEmpty else { return nil }
+		return text.split(separator: "\n", omittingEmptySubsequences: false)
+			.map { "\(indent)// \($0)" }.joined(separator: "\n")
+	}
+
+	static func renderKeymap(
+		config: KeymapConfig, layout: KeyboardLayout, defines: [String: String],
+		layerBindings: [[String]], macros: MacroBuilder, date: Date
+	) -> String {
+		var out: [String] = [
+			"/*",
+			" * Generated by \(generatorName) on \(KeymapConfig.timestamp(date)).",
+			" * Keyboard: \(layout.name), target: \(config.board) / \(config.shield)",
+			" */",
+			"",
+		]
+		out += config.layers.enumerated().map { i, layer in "#define \(defines[layer.name] ?? "LAYER_\(i)") \(i)" }
+		out.append("")
+		var pointing: [String] = []
+		if !config.advanced.mouseMove.isEmpty { pointing.append("#define ZMK_POINTING_DEFAULT_MOVE_VAL \(config.advanced.mouseMove)") }
+		if !config.advanced.mouseScroll.isEmpty { pointing.append("#define ZMK_POINTING_DEFAULT_SCRL_VAL \(config.advanced.mouseScroll)") }
+		if !pointing.isEmpty { out += pointing + [""] }
+
+		out += [
+			"#include <behaviors.dtsi>",
+			"#include <dt-bindings/zmk/bt.h>",
+			"#include <dt-bindings/zmk/keys.h>",
+			"#include <dt-bindings/zmk/outputs.h>",
+			"#include <dt-bindings/zmk/pointing.h>",
+			"#include <dt-bindings/zmk/rgb.h>",
+			"",
+		]
+		let custom = config.custom.trimmingCharacters(in: .whitespacesAndNewlines)
+		if !custom.isEmpty {
+			out += ["/* Custom DeviceTree code */", custom, ""]
+		}
+
+		out += ["/ {", "\tkeymap {", "\t\tcompatible = \"zmk,keymap\";"]
+		let leading = layout.leadingBindings(shield: config.shield)
+		for (li, layer) in config.layers.enumerated() {
+			if let note = comment(layer.notes, indent: "\t\t") { out.append(note) }
+			out.append("\t\tlayer_\(li) {")
+			out.append("\t\t\tdisplay-name = \(dtsString(layer.name));")
+			out.append("\t\t\tbindings = <")
+			out += alignedRows(layout: layout, leading: leading, bindings: layerBindings[li]).map { "\t\t\t\t" + $0 }
+			out.append("\t\t\t>;")
+			out.append("\t\t};")
+		}
+		out.append("\t};")
+		out += macros.nodes.map { "\t" + $0.render() }
+		out += ["};", ""]
+		return out.joined(separator: "\n")
+	}
+
+	/// Lays bindings out in matrix-like columns so the keymap stays readable.
+	static func alignedRows(layout: KeyboardLayout, leading: [String], bindings: [String]) -> [String] {
+		var rows: [String] = leading
+		let columnCount = (layout.bindingColumns.flatMap { $0 }.max() ?? 0) + 1
+		var widths = Array(repeating: 0, count: columnCount)
+		var cursor = 0
+		var placed: [[(column: Int, text: String)]] = []
+		for columns in layout.bindingColumns {
+			var row: [(Int, String)] = []
+			for column in columns where cursor < bindings.count {
+				row.append((column, bindings[cursor]))
+				widths[column] = max(widths[column], bindings[cursor].count)
+				cursor += 1
+			}
+			placed.append(row)
+		}
+		for row in placed {
+			var line = ""
+			var nextColumn = 0
+			for (column, text) in row {
+				for skipped in nextColumn..<column { line += String(repeating: " ", count: widths[skipped] + 1) }
+				line += text.padding(toLength: widths[column] + 1, withPad: " ", startingAt: 0)
+				nextColumn = column + 1
+			}
+			while line.hasSuffix(" ") { line.removeLast() }
+			rows.append(line)
+		}
+		return rows
+	}
+
+	static func renderConf(config: KeymapConfig, date: Date) -> String {
+		var out = ["# Generated by \(generatorName) on \(KeymapConfig.timestamp(date)).", ""]
+		let adv = config.advanced
+		let user = config.kconfig ?? [:]
+		var lines: [(comment: String, key: String, value: String)] = []
+		// USB logging itself is enabled by the zmk-usb-logging snippet, which
+		// also adds the CDC ACM DeviceTree node the Kconfig option depends on.
+		if adv.logging == "usb minimal" {
+			lines.append(("USB logging (minimal): suppress ZMK debug messages", "CONFIG_ZMK_LOGGING_MINIMAL", "y"))
+		}
+		switch adv.kro {
+		case "12kro":
+			lines.append(("12-key rollover", "CONFIG_ZMK_HID_REPORT_TYPE_HKRO", "y"))
+			lines.append(("", "CONFIG_ZMK_HID_KEYBOARD_REPORT_SIZE", "12"))
+		case "nkro":
+			lines.append(("Full n-key rollover", "CONFIG_ZMK_HID_REPORT_TYPE_NKRO", "y"))
+		default:
+			break
+		}
+		if let bt = AdvancedSettings.parseBTParams(adv.btParams) {
+			lines.append(("Split BLE link tuned for battery life", "CONFIG_ZMK_SPLIT_BLE_PREF_INT", String(bt.interval)))
+			lines.append(("", "CONFIG_ZMK_SPLIT_BLE_PREF_LATENCY", String(bt.latency)))
+			lines.append(("", "CONFIG_ZMK_SPLIT_BLE_PREF_TIMEOUT", String(bt.timeout)))
+		}
+		// An explicit Kconfig entry wins over the same option derived from Advanced settings.
+		for line in lines where user[line.key] == nil {
+			if !line.comment.isEmpty { out.append("# \(line.comment)") }
+			out.append("\(line.key)=\(line.value)")
+		}
+		if !user.isEmpty {
+			out.append("# Kconfig")
+			out += user.keys.sorted().map { "\($0)=\(user[$0]!)" }
+		}
+		out.append("")
+		return out.joined(separator: "\n")
+	}
+}
+
+/// Builds `ZMK_MACRO` definitions for the string behaviors, de-duplicating identical strings.
+struct MacroBuilder {
+	struct Node {
+		let label: String
+		let groups: [String]
+
+		func render() -> String {
+			let bindings = groups.map { "<\($0)>" }.joined(separator: ", ")
+			return "ZMK_MACRO(\(label), wait-ms = <10>; tap-ms = <10>; bindings = \(bindings);)"
+		}
+	}
+
+	private(set) var nodes: [Node] = []
+	private var labels: [String: String] = [:]
+
+	mutating func label(for text: String, behavior: String) -> String {
+		let key = behavior + "\u{0}" + text
+		if let existing = labels[key] { return existing }
+		var label = String(format: "m_%08x", Self.fnv1a(key))
+		while nodes.contains(where: { $0.label == label }) { label += "_" }
+		nodes.append(Node(label: label, groups: Self.groups(for: text, behavior: behavior)))
+		labels[key] = label
+		return label
+	}
+
+	static func fnv1a(_ s: String) -> UInt32 {
+		var hash: UInt32 = 0x811c_9dc5
+		for byte in s.utf8 {
+			hash = (hash ^ UInt32(byte)) &* 0x0100_0193
+		}
+		return hash
+	}
+
+	static let asciiKeys: [Character: String] = {
+		var map: [Character: String] = [" ": "SPACE", "\n": "RETURN", "\t": "TAB"]
+		for scalar in UnicodeScalar("a").value...UnicodeScalar("z").value {
+			let c = Character(UnicodeScalar(scalar)!)
+			map[c] = String(c).uppercased()
+			map[Character(String(c).uppercased())] = "LS(\(String(c).uppercased()))"
+		}
+		for d in 0...9 { map[Character(String(d))] = "NUMBER_\(d)" }
+		let symbols: [Character: String] = [
+			"!": "EXCLAMATION", "@": "AT_SIGN", "#": "HASH", "$": "DOLLAR", "%": "PERCENT", "^": "CARET",
+			"&": "AMPERSAND", "*": "ASTERISK", "(": "LEFT_PARENTHESIS", ")": "RIGHT_PARENTHESIS",
+			"-": "MINUS", "_": "UNDERSCORE", "=": "EQUAL", "+": "PLUS", "[": "LEFT_BRACKET",
+			"]": "RIGHT_BRACKET", "{": "LEFT_BRACE", "}": "RIGHT_BRACE", "\\": "BACKSLASH", "|": "PIPE",
+			";": "SEMICOLON", ":": "COLON", "'": "SINGLE_QUOTE", "\"": "DOUBLE_QUOTES", ",": "COMMA",
+			"<": "LESS_THAN", ".": "PERIOD", ">": "GREATER_THAN", "/": "SLASH", "?": "QUESTION",
+			"`": "GRAVE", "~": "TILDE",
+		]
+		map.merge(symbols) { a, _ in a }
+		return map
+	}()
+
+	private static func hexKeys(_ value: UInt32) -> [String] {
+		String(value, radix: 16).map { c in c.isNumber ? "NUMBER_\(c)" : String(c).uppercased() }
+	}
+
+	/// Returns a message if the text cannot be typed by the behavior.
+	static func problem(in text: String, behavior: String) -> String? {
+		switch behavior {
+		case "$ascii_string":
+			if let bad = text.first(where: { asciiKeys[$0] == nil }) {
+				return "ASCII String cannot type \(String(bad).debugDescription). Use a Unicode String behavior instead."
+			}
+		case "$unicode_string_windows":
+			if let bad = text.unicodeScalars.first(where: { $0.value > 255 && asciiKeys[Character($0)] == nil }) {
+				return "Windows Alt codes only cover code points up to 255; \"\(bad)\" is U+\(String(bad.value, radix: 16, uppercase: true))."
+			}
+		default:
+			break
+		}
+		return nil
+	}
+
+	/// Macro binding groups. Characters a US layout can type are tapped
+	/// directly (as the web configurator does); others use the OS input method.
+	static func groups(for text: String, behavior: String) -> [String] {
+		var groups: [String] = []
+		var pending: [String] = []
+		func flush() {
+			if !pending.isEmpty { groups.append("&macro_tap " + pending.joined(separator: " ")) }
+			pending.removeAll()
+		}
+		for scalar in text.unicodeScalars {
+			if let key = asciiKeys[Character(scalar)] {
+				pending.append("&kp \(key)")
+				continue
+			}
+			let hex = hexKeys(scalar.value).map { "&kp \($0)" }.joined(separator: " ")
+			switch behavior {
+			case "$unicode_string_windows":
+				// Hold Alt and type 0 + the decimal code on the number pad (Num Lock on).
+				flush()
+				let digits = "0" + String(format: "%03d", scalar.value)
+				groups.append("&macro_press &kp LEFT_ALT")
+				groups.append("&macro_tap " + digits.map { "&kp KP_NUMBER_\($0)" }.joined(separator: " "))
+				groups.append("&macro_release &kp LEFT_ALT")
+			case "$unicode_string_wincompose":
+				// WinCompose: Compose (Right Alt), u, hex code, Enter.
+				pending.append("&kp RIGHT_ALT &kp U \(hex) &kp RETURN")
+			default:
+				// Linux (IBus/GTK): Ctrl+Shift+U, hex code, Space.
+				flush()
+				groups.append("&macro_press &kp LEFT_CONTROL &kp LEFT_SHIFT")
+				groups.append("&macro_tap &kp U")
+				groups.append("&macro_release &kp LEFT_CONTROL &kp LEFT_SHIFT")
+				pending.append("\(hex) &kp SPACE")
+			}
+		}
+		flush()
+		return groups
+	}
+}
