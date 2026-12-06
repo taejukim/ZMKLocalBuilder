@@ -10,7 +10,7 @@ Docker나 서버는 필요 없습니다. SliceMK와는 관계없는 개인 프�
 2. `ZMK Local Builder`를 `Applications`로 끌어다 놓습니다. Apple Silicon과 Intel을 모두 지원하는 universal 빌드입니다.
 3. 처음 실행할 때 확인이 필요합니다. Apple Developer ID로 서명·공증하지 않은 앱이라 macOS가 "확인할 수 없음"이라며 실행을 막습니다. 다음 중 하나로 허용합니다.
    - **시스템 설정 > 개인정보 보호 및 보안**에서 ZMK Local Builder의 **그래도 열기**를 누릅니다.
-   - 또는 터미널에서 `xattr -dr com.apple.quarantine "/Applications/ZMK Local Builder.app"`를 실행합니다.
+   - 또는 터미널에서 `/usr/bin/xattr -dr com.apple.quarantine "/Applications/ZMK Local Builder.app"`를 실행합니다. pyenv나 pip로 설치한 `xattr`가 먼저 잡히면 `-r` 옵션이 없어 실패하므로 전체 경로로 실행합니다.
 
 ## 직접 빌드
 
